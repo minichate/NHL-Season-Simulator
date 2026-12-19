@@ -9,6 +9,10 @@ A high-performance Monte Carlo simulator for NHL regular seasons, playoff seedin
 - **Live NHL API integration**: Fetches current standings (`goalFor`, `goalAgainst`, `RW`, `ROW`, points) and remaining regular-season games directly from `api-web.nhle.com`, filtering out completed, postponed, and cancelled games.
 - **Modern 32-team NHL seeding & tiebreakers**: Top 3 per division + 2 wild cards per conference, ranked by points, regulation wins (`RW`), regulation + OT wins (`ROW`), total wins, and random tiebreak.
 - **Full 4-round Stanley Cup playoff bracket**: Simulates all 15 best-of-7 series (2-2-1-1-1 home-ice format) per season to estimate Round 2, Conference Finals, Stanley Cup Finals, and Cup Win probabilities.
+- **Self-trained Play-by-Play Expected Goals (`--model xg`)**:
+  - Incrementally fetches and caches completed NHL play-by-play games from `api-web.nhle.com`
+  - Trains a 26-feature L2-regularized logistic regression xG model in Rust (distance, angle, shot type, rebounds + cross-crease speed, rush, turnovers, faceoffs, manpower, empty net) with 5-fold cross-validated AUC
+  - Computes flurry-adjusted `xGF%` and team goaltending `GSAx`, blending **54% scoring chances + 29% goaltending + 17% OT-as-tie win%** with time-decay mean reversion for future games and playoffs
 - **Strength-weighted probability model** (`--model strength`, default):
   - 50/50 blend of Bayesian-shrunk points% and Pythagorean goal-differential expectation ($k = 2.1$)
   - Home-ice advantage (disabled on neutral-site games)
@@ -46,6 +50,9 @@ cargo build --release
 # Run 10,000,000 simulations on macOS Metal GPU
 ./target/release/nhl-sim --sims 10000000 --gpu
 
+# Run 10,000,000 simulations on macOS Metal GPU with self-trained xG model
+./target/release/nhl-sim --model xg --sims 10000000 --gpu
+
 # Save a live snapshot for offline or reproducible runs
 ./target/release/nhl-sim --sims 100000 --save-snapshot snapshot.json
 ./target/release/nhl-sim --snapshot snapshot.json --sims 1000000 --team NYR
@@ -60,7 +67,8 @@ cargo build --release
 | --- | --- | --- |
 | `-n, --sims <N>` | `100000` | Number of simulated seasons |
 | `-t, --team <ABBREV>` | — | Focus team (e.g. `TOR`, `NYR`) for seed distribution & game leverage |
-| `-m, --model <MODEL>` | `strength` | Probability model: `strength` or `uniform` |
+| `-m, --model <MODEL>` | `strength` | Probability model: `strength`, `xg`, or `uniform` |
+| `--xg-cache <PATH>` | `~/.cache/nhl-sim/shots.json` | Cache file for parsed NHL play-by-play shots (`--model xg`) |
 | `--gpu` | `false` | Run simulation on macOS Metal GPU compute shader |
 | `--no-uncertainty` | `false` | Disable per-season team-strength posterior uncertainty |
 | `-f, --format <FMT>` | `table` | Output format: `table`, `json`, or `csv` |

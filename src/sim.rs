@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::gpu;
 use crate::model::{Conference, SeasonSnapshot};
 use crate::seeding::{ClinchStatus, ConferenceLayout, ConferenceSeeding, TeamSim};
+use crate::xg::XgModelSummary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
@@ -20,6 +21,8 @@ pub enum Backend {
 pub enum ProbModel {
     /// Team-strength weighted probabilities (Pythagorean + point% + home ice + B2B fatigue)
     Strength,
+    /// Self-trained NHL Play-by-Play Expected Goals (54% flurry-xG + 29% GSAx + 17% win%)
+    Xg,
     /// Original uniform weights: 38% Home Reg, 38% Away Reg, 12% Home OT/SO, 12% Away OT/SO
     Uniform,
 }
@@ -76,6 +79,10 @@ pub struct TeamOdds {
     pub conf_final_pct: f64,
     pub cup_final_pct: f64,
     pub cup_win_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xgf_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gsax: Option<f64>,
     pub seed_probs: Vec<f64>,
 }
 
@@ -468,6 +475,7 @@ pub fn run_simulation(
     model: ProbModel,
     uncertainty: bool,
     backend: Backend,
+    xg_summary: Option<&XgModelSummary>,
     target_team: Option<&str>,
     seed: u64,
 ) -> anyhow::Result<SimResults> {
@@ -511,7 +519,36 @@ pub fn run_simulation(
         };
 
         // 50/50 blend of points% and Pythagorean goal-differential expectation
-        strengths[t.id] = (0.5 * pts_strength + 0.5 * pyth_strength).clamp(0.30, 0.70);
+        let standings_strength = (0.5 * pts_strength + 0.5 * pyth_strength).clamp(0.30, 0.70);
+
+        strengths[t.id] = if model == ProbModel::Xg {
+            if let Some(xg_sum) = xg_summary {
+                if let Some(st) = xg_sum.team_stats.get(&t.abbrev) {
+                    // 54% Scoring Chances: flurry-adjusted xG Pythagorean (prior ~45 games = 125 xG)
+                    let xgf = st.flurry_xgf + 125.0;
+                    let xga = st.flurry_xga + 125.0;
+                    let xg_strength = (xgf * xgf) / (xgf * xgf + xga * xga);
+
+                    // 29% Goaltending: shrunk GSAx/game (prior 45 games at 0.0 GSAx)
+                    let gsax_per_game = st.gsax / (st.games as f64 + 45.0);
+                    let goalie_strength = (0.5 + 0.20 * gsax_per_game).clamp(0.35, 0.65);
+
+                    // 17% Ability to Win: regulation win% treating OT/SO games as ties (prior 45 games)
+                    let ot_games = t.wins.saturating_sub(t.reg_wins) + t.ot_losses;
+                    let reg_win_eq = t.reg_wins as f64 + 0.5 * ot_games as f64;
+                    let win_strength = (reg_win_eq + 22.5) / (t.games_played as f64 + 45.0);
+
+                    (0.54 * xg_strength + 0.29 * goalie_strength + 0.17 * win_strength)
+                        .clamp(0.32, 0.68)
+                } else {
+                    standings_strength
+                }
+            } else {
+                standings_strength
+            }
+        } else {
+            standings_strength
+        };
 
         // Posterior uncertainty shrinks as more games are played
         let std_prob = 0.035 / (1.0 + (t.games_played as f64) / 25.0).sqrt();
@@ -538,7 +575,11 @@ pub fn run_simulation(
         abbrev_to_id.insert(t.abbrev.as_str(), t.id);
     }
 
-    // Track last played day per team for back-to-back fatigue detection
+    // Track last played day per team for back-to-back fatigue detection + time-decay regression
+    let first_day = snapshot
+        .remaining_games
+        .first()
+        .and_then(|g| parse_day_number(&g.date));
     let mut last_day = [i64::MIN / 2; 32];
     let sim_games: Vec<SimGame> = snapshot
         .remaining_games
@@ -557,29 +598,39 @@ pub fn run_simulation(
                 last_day[away_id] = d;
             }
 
+            // Regress games further in the future slightly toward 0.500 (like MoneyPuck)
+            let days_ahead = match (first_day, day_num) {
+                (Some(f), Some(d)) => (d - f).max(0) as f64,
+                _ => 0.0,
+            };
+            let decay = if model == ProbModel::Xg {
+                1.0 / (1.0 + days_ahead / 360.0)
+            } else {
+                1.0
+            };
+            let hs = 0.5 + (strengths[home_id] - 0.5) * decay;
+            let as_ = 0.5 + (strengths[away_id] - 0.5) * decay;
+
             SimGame {
                 home_id,
                 away_id,
-                t: compute_thresholds(
-                    strengths[home_id],
-                    strengths[away_id],
-                    g.neutral_site,
-                    home_b2b,
-                    away_b2b,
-                    model,
-                ),
+                t: compute_thresholds(hs, as_, g.neutral_site, home_b2b, away_b2b, model),
             }
         })
         .collect();
 
     // Precompute 32x32 playoff game home-win probabilities in u32 space
+    // (playoffs are ~120 days ahead -> mild time-decay regression for xG model)
+    let playoff_decay = if model == ProbModel::Xg { 0.78 } else { 1.0 };
     let mut playoff_home_u32 = [[prob_to_u32(0.5); 32]; 32];
     for h in 0..32 {
         for a in 0..32 {
             let p = if model == ProbModel::Uniform {
                 0.5
             } else {
-                compute_home_win_prob(strengths[h], strengths[a], false, false, false)
+                let hs = 0.5 + (strengths[h] - 0.5) * playoff_decay;
+                let as_ = 0.5 + (strengths[a] - 0.5) * playoff_decay;
+                compute_home_win_prob(hs, as_, false, false, false)
             };
             playoff_home_u32[h][a] = prob_to_u32(p);
         }
@@ -600,7 +651,7 @@ pub fn run_simulation(
         arr
     };
 
-    let use_uncertainty = uncertainty && model == ProbModel::Strength;
+    let use_uncertainty = uncertainty && model != ProbModel::Uniform;
 
     let prep = PreparedSim {
         base_teams,
@@ -646,6 +697,18 @@ pub fn run_simulation(
                 t.id,
                 t.division.index_in_conference(),
             );
+            let (xgf_pct, gsax) = xg_summary
+                .and_then(|s| s.team_stats.get(&t.abbrev))
+                .map(|st| {
+                    let denom = st.flurry_xgf + st.flurry_xga;
+                    let pct = if denom > 0.0 {
+                        100.0 * st.flurry_xgf / denom
+                    } else {
+                        50.0
+                    };
+                    (Some(pct), Some(st.gsax))
+                })
+                .unwrap_or((None, None));
             TeamOdds {
                 abbrev: t.abbrev.clone(),
                 name: t.name.clone(),
@@ -661,6 +724,8 @@ pub fn run_simulation(
                 conf_final_pct: 100.0 * acc.conf_final[t.id] as f64 / n_f,
                 cup_final_pct: 100.0 * acc.cup_final[t.id] as f64 / n_f,
                 cup_win_pct: 100.0 * acc.cup_win[t.id] as f64 / n_f,
+                xgf_pct,
+                gsax,
                 seed_probs: acc.finish_counts[t.id]
                     .iter()
                     .map(|&c| 100.0 * c as f64 / n_f)

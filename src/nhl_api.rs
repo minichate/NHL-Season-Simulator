@@ -15,6 +15,51 @@ struct StandingsResponse {
     standings: Vec<ApiStanding>,
 }
 
+/// Fetch all completed regular-season game IDs for the current season up to today.
+pub fn fetch_completed_game_ids(season_start_date: &str, today_date: &str) -> Result<Vec<u64>> {
+    let client = Client::builder()
+        .user_agent("nhl-sim/0.1")
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let mut game_ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut next_date = Some(season_start_date.to_string());
+
+    while let Some(date_str) = next_date {
+        if date_str.as_str() > today_date {
+            break;
+        }
+        let url = format!("https://api-web.nhle.com/v1/schedule/{date_str}");
+        let sched: ScheduleResponse = client
+            .get(&url)
+            .send()
+            .with_context(|| format!("failed to fetch schedule from {url}"))?
+            .error_for_status()
+            .with_context(|| format!("schedule endpoint error for {url}"))?
+            .json()
+            .with_context(|| format!("failed to parse schedule JSON from {url}"))?;
+
+        for day in sched.game_week {
+            if day.date.as_str() > today_date {
+                continue;
+            }
+            for g in day.games {
+                if g.game_type == 2 && (g.game_state == "OFF" || g.game_state == "FINAL") {
+                    if seen.insert(g.id) {
+                        game_ids.push(g.id);
+                    }
+                }
+            }
+        }
+
+        next_date = sched.next_start_date;
+    }
+
+    game_ids.sort_unstable();
+    Ok(game_ids)
+}
+
 #[derive(Debug, Deserialize)]
 struct LocalizedString {
     default: String,

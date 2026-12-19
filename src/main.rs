@@ -3,6 +3,7 @@ mod model;
 mod nhl_api;
 mod seeding;
 mod sim;
+mod xg;
 
 use std::fs;
 use std::path::PathBuf;
@@ -61,6 +62,10 @@ struct Cli {
     #[arg(long)]
     save_snapshot: Option<PathBuf>,
 
+    /// Path to cached NHL play-by-play shots JSON (used with --model xg)
+    #[arg(long)]
+    xg_cache: Option<PathBuf>,
+
     /// Deterministic RNG seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -73,13 +78,22 @@ fn print_table(results: &SimResults, top_games: usize, elapsed_ms: f64) {
         results.num_sims, results.backend, elapsed_ms, sims_per_sec
     );
 
+    let has_xg = results.teams.iter().any(|t| t.xgf_pct.is_some());
     for conf in [Conference::East, Conference::West] {
         println!("=== {} Conference ===", conf.name());
-        println!(
-            "{:<6} {:<23} {:>3} {:>4} {:>5} {:>4} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7}",
-            "TEAM", "NAME", "GP", "PTS", "AVG", "MAG", "PLAYOFF", "DIV%", "R2%", "CF%", "SCF%", "CUP%"
-        );
-        println!("{}", "-".repeat(100));
+        if has_xg {
+            println!(
+                "{:<6} {:<23} {:>3} {:>4} {:>5} {:>4} {:>6} {:>6} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7}",
+                "TEAM", "NAME", "GP", "PTS", "AVG", "MAG", "xGF%", "GSAx", "PLAYOFF", "DIV%", "R2%", "CF%", "SCF%", "CUP%"
+            );
+            println!("{}", "-".repeat(114));
+        } else {
+            println!(
+                "{:<6} {:<23} {:>3} {:>4} {:>5} {:>4} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7}",
+                "TEAM", "NAME", "GP", "PTS", "AVG", "MAG", "PLAYOFF", "DIV%", "R2%", "CF%", "SCF%", "CUP%"
+            );
+            println!("{}", "-".repeat(100));
+        }
         for t in results.teams.iter().filter(|t| t.conference == conf) {
             let tag = match t.status {
                 ClinchStatus::Clinched => "*",
@@ -93,21 +107,41 @@ fn print_table(results: &SimResults, top_games: usize, elapsed_ms: f64) {
                 (_, Some(m)) => m.to_string(),
                 (_, None) => "-".to_string(),
             };
-            println!(
-                "{:<6} {:<23} {:>3} {:>4} {:>5.1} {:>4} {:>7.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}%",
-                team_col,
-                t.name,
-                t.games_played,
-                t.current_points,
-                t.avg_points,
-                mag_col,
-                t.playoff_pct,
-                t.division_win_pct,
-                t.round2_pct,
-                t.conf_final_pct,
-                t.cup_final_pct,
-                t.cup_win_pct
-            );
+            if has_xg {
+                println!(
+                    "{:<6} {:<23} {:>3} {:>4} {:>5.1} {:>4} {:>5.1}% {:>+6.1} {:>7.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}%",
+                    team_col,
+                    t.name,
+                    t.games_played,
+                    t.current_points,
+                    t.avg_points,
+                    mag_col,
+                    t.xgf_pct.unwrap_or(50.0),
+                    t.gsax.unwrap_or(0.0),
+                    t.playoff_pct,
+                    t.division_win_pct,
+                    t.round2_pct,
+                    t.conf_final_pct,
+                    t.cup_final_pct,
+                    t.cup_win_pct
+                );
+            } else {
+                println!(
+                    "{:<6} {:<23} {:>3} {:>4} {:>5.1} {:>4} {:>7.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}% {:>6.2}%",
+                    team_col,
+                    t.name,
+                    t.games_played,
+                    t.current_points,
+                    t.avg_points,
+                    mag_col,
+                    t.playoff_pct,
+                    t.division_win_pct,
+                    t.round2_pct,
+                    t.conf_final_pct,
+                    t.cup_final_pct,
+                    t.cup_win_pct
+                );
+            }
         }
         println!();
     }
@@ -195,6 +229,37 @@ fn main() -> Result<()> {
             .with_context(|| format!("failed to write snapshot to {}", save_path.display()))?;
     }
 
+    let xg_summary = if cli.model == ProbModel::Xg {
+        let cache_path = cli.xg_cache.clone().unwrap_or_else(|| {
+            if let Ok(home) = std::env::var("HOME") {
+                PathBuf::from(home).join(".cache/nhl-sim/shots.json")
+            } else {
+                PathBuf::from("xg_shots_cache.json")
+            }
+        });
+        let today = snapshot
+            .fetched_at
+            .get(0..10)
+            .unwrap_or("2026-12-31")
+            .to_string();
+        let shot_cache = xg::load_or_fetch_shots(&cache_path, &today, cli.snapshot.is_some())?;
+        let t_xg = Instant::now();
+        let summary = xg::train_and_score_xg(&shot_cache)?;
+        if cli.format == OutputFormat::Table {
+            println!(
+                "Trained xG model on {} shots ({} goals) across {} games in {:.1}ms — 5-fold CV AUC: {:.4}",
+                summary.num_shots,
+                summary.num_goals,
+                summary.num_games,
+                t_xg.elapsed().as_secs_f64() * 1000.0,
+                summary.cv_auc
+            );
+        }
+        Some(summary)
+    } else {
+        None
+    };
+
     let backend = if cli.gpu { Backend::Gpu } else { Backend::Cpu };
     let start = Instant::now();
     let results = sim::run_simulation(
@@ -203,6 +268,7 @@ fn main() -> Result<()> {
         cli.model,
         !cli.no_uncertainty,
         backend,
+        xg_summary.as_ref(),
         cli.team.as_deref(),
         cli.seed,
     )?;
