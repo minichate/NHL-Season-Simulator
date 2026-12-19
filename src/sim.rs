@@ -496,22 +496,22 @@ pub fn run_simulation(
         };
         current_points[t.id] = t.points;
 
-        // Bayesian-shrunk point percentage (8 games of .500 prior)
-        let pts_strength = (t.points as f64 + 8.0) / (2.0 * t.games_played as f64 + 16.0);
+        // Bayesian-shrunk point percentage (50-game .500 prior to reflect NHL parity & mean reversion)
+        let pts_strength = (t.points as f64 + 50.0) / (2.0 * t.games_played as f64 + 100.0);
 
-        // Pythagorean win expectation from GF/GA (exponent 2.1, shrunk with 25 goals prior)
+        // Pythagorean win expectation from GF/GA (exponent 2.0, shrunk with 150 goals / ~50 games prior)
         let pyth_strength = if t.goal_for > 0 || t.goal_against > 0 {
-            let gf = t.goal_for as f64 + 25.0;
-            let ga = t.goal_against as f64 + 25.0;
-            let gf_k = gf.powf(2.1);
-            let ga_k = ga.powf(2.1);
+            let gf = t.goal_for as f64 + 150.0;
+            let ga = t.goal_against as f64 + 150.0;
+            let gf_k = gf * gf;
+            let ga_k = ga * ga;
             gf_k / (gf_k + ga_k)
         } else {
             pts_strength
         };
 
         // 50/50 blend of points% and Pythagorean goal-differential expectation
-        strengths[t.id] = (0.5 * pts_strength + 0.5 * pyth_strength).clamp(0.20, 0.80);
+        strengths[t.id] = (0.5 * pts_strength + 0.5 * pyth_strength).clamp(0.30, 0.70);
 
         // Posterior uncertainty shrinks as more games are played
         let std_prob = 0.035 / (1.0 + (t.games_played as f64) / 25.0).sqrt();
