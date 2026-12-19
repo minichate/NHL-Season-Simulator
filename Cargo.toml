@@ -1,0 +1,20 @@
+[package]
+name = "nhl-sim"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Monte Carlo NHL season & playoff odds simulator"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+rand = "0.8"
+rand_xoshiro = "0.6"
+rayon = "1.10"
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
