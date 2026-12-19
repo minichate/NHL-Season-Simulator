@@ -524,22 +524,22 @@ pub fn run_simulation(
         strengths[t.id] = if model == ProbModel::Xg {
             if let Some(xg_sum) = xg_summary {
                 if let Some(st) = xg_sum.team_stats.get(&t.abbrev) {
-                    // 54% Scoring Chances: flurry-adjusted xG Pythagorean (prior ~45 games = 125 xG)
-                    let xgf = st.flurry_xgf + 125.0;
-                    let xga = st.flurry_xga + 125.0;
+                    // 54% Scoring Chances: flurry-adjusted xG Pythagorean (15-game prior = ~42 xG)
+                    let xgf = st.flurry_xgf + 42.0;
+                    let xga = st.flurry_xga + 42.0;
                     let xg_strength = (xgf * xgf) / (xgf * xgf + xga * xga);
 
-                    // 29% Goaltending: shrunk GSAx/game (prior 45 games at 0.0 GSAx)
-                    let gsax_per_game = st.gsax / (st.games as f64 + 45.0);
-                    let goalie_strength = (0.5 + 0.20 * gsax_per_game).clamp(0.35, 0.65);
+                    // 29% Goaltending: shrunk GSAx/game (15-game prior at 0.0 GSAx)
+                    let gsax_per_game = st.gsax / (st.games as f64 + 15.0);
+                    let goalie_strength = (0.5 + 0.28 * gsax_per_game).clamp(0.32, 0.68);
 
-                    // 17% Ability to Win: regulation win% treating OT/SO games as ties (prior 45 games)
+                    // 17% Ability to Win: regulation win% treating OT/SO games as ties (15-game prior)
                     let ot_games = t.wins.saturating_sub(t.reg_wins) + t.ot_losses;
                     let reg_win_eq = t.reg_wins as f64 + 0.5 * ot_games as f64;
-                    let win_strength = (reg_win_eq + 22.5) / (t.games_played as f64 + 45.0);
+                    let win_strength = (reg_win_eq + 7.5) / (t.games_played as f64 + 15.0);
 
                     (0.54 * xg_strength + 0.29 * goalie_strength + 0.17 * win_strength)
-                        .clamp(0.32, 0.68)
+                        .clamp(0.28, 0.72)
                 } else {
                     standings_strength
                 }
@@ -604,7 +604,7 @@ pub fn run_simulation(
                 _ => 0.0,
             };
             let decay = if model == ProbModel::Xg {
-                1.0 / (1.0 + days_ahead / 360.0)
+                1.0 / (1.0 + days_ahead / 400.0)
             } else {
                 1.0
             };
