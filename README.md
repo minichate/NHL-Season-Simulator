@@ -21,10 +21,10 @@ A high-performance Monte Carlo simulator for NHL regular seasons, playoff seedin
 
 ## Performance
 
-Built with zero-allocation stack state, packed `u64` tiebreak keys, integer `u32` RNG thresholds (`Xoshiro256PlusPlus`), and multi-core `rayon` parallelism:
+Built with zero-allocation stack state, packed `u64` tiebreak keys, integer `u32` RNG thresholds (`Xoshiro256PlusPlus`), multi-core `rayon` parallelism on CPU, and a Metal compute shader (`--gpu` on macOS) using transposed on-chip LDS memory and threadgroup-local accumulators:
 
-- **~430,000–470,000 full seasons/sec** (all 32 teams + 4-round Stanley Cup playoffs)
-- **~185,000–390,000 full seasons/sec** with per-team seed distribution and critical-game sensitivity analysis
+- **CPU (`rayon`)**: **~430,000–470,000 full seasons/sec** (all 32 teams + 4-round Stanley Cup playoffs)
+- **Metal GPU (`--gpu`)**: **~3.6M–3.7M full seasons/sec** (50,000,000 seasons + 4-round playoffs in ~13.5s on AMD Radeon Pro 5300M)
 
 ## Installation & Usage
 
@@ -43,6 +43,9 @@ cargo build --release
 # Run 1,000,000 simulations with seed distribution & "who to root for" for TOR
 ./target/release/nhl-sim --sims 1000000 --team TOR
 
+# Run 10,000,000 simulations on macOS Metal GPU
+./target/release/nhl-sim --sims 10000000 --gpu
+
 # Save a live snapshot for offline or reproducible runs
 ./target/release/nhl-sim --sims 100000 --save-snapshot snapshot.json
 ./target/release/nhl-sim --snapshot snapshot.json --sims 1000000 --team NYR
@@ -58,6 +61,7 @@ cargo build --release
 | `-n, --sims <N>` | `100000` | Number of simulated seasons |
 | `-t, --team <ABBREV>` | — | Focus team (e.g. `TOR`, `NYR`) for seed distribution & game leverage |
 | `-m, --model <MODEL>` | `strength` | Probability model: `strength` or `uniform` |
+| `--gpu` | `false` | Run simulation on macOS Metal GPU compute shader |
 | `--no-uncertainty` | `false` | Disable per-season team-strength posterior uncertainty |
 | `-f, --format <FMT>` | `table` | Output format: `table`, `json`, or `csv` |
 | `--top-games <N>` | `15` | Number of top "who to root for" games shown in table mode |

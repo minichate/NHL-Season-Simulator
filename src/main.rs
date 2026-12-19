@@ -1,3 +1,4 @@
+mod gpu;
 mod model;
 mod nhl_api;
 mod seeding;
@@ -12,7 +13,7 @@ use clap::{Parser, ValueEnum};
 
 use crate::model::Conference;
 use crate::seeding::ClinchStatus;
-use crate::sim::{ProbModel, SimResults};
+use crate::sim::{Backend, ProbModel, SimResults};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
@@ -35,6 +36,10 @@ struct Cli {
     /// Game outcome probability model
     #[arg(short, long, value_enum, default_value_t = ProbModel::Strength)]
     model: ProbModel,
+
+    /// Run simulation on macOS Metal GPU instead of CPU
+    #[arg(long, default_value_t = false)]
+    gpu: bool,
 
     /// Disable per-season team-strength posterior uncertainty (only applies to strength model)
     #[arg(long, default_value_t = false)]
@@ -64,8 +69,8 @@ struct Cli {
 fn print_table(results: &SimResults, top_games: usize, elapsed_ms: f64) {
     let sims_per_sec = (results.num_sims as f64) / (elapsed_ms / 1000.0);
     println!(
-        "Simulated {} seasons in {:.1}ms ({:.0} seasons/sec)\n",
-        results.num_sims, elapsed_ms, sims_per_sec
+        "Simulated {} seasons on {} in {:.1}ms ({:.0} seasons/sec)\n",
+        results.num_sims, results.backend, elapsed_ms, sims_per_sec
     );
 
     for conf in [Conference::East, Conference::West] {
@@ -190,12 +195,14 @@ fn main() -> Result<()> {
             .with_context(|| format!("failed to write snapshot to {}", save_path.display()))?;
     }
 
+    let backend = if cli.gpu { Backend::Gpu } else { Backend::Cpu };
     let start = Instant::now();
     let results = sim::run_simulation(
         &snapshot,
         cli.sims,
         cli.model,
         !cli.no_uncertainty,
+        backend,
         cli.team.as_deref(),
         cli.seed,
     )?;

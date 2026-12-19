@@ -4,8 +4,17 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::gpu;
 use crate::model::{Conference, SeasonSnapshot};
 use crate::seeding::{ClinchStatus, ConferenceLayout, ConferenceSeeding, TeamSim};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Backend {
+    /// Multi-core CPU (rayon)
+    Cpu,
+    /// macOS Metal GPU compute shader
+    Gpu,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProbModel {
@@ -27,11 +36,28 @@ enum Outcome {
 }
 
 #[derive(Clone, Copy)]
-struct SimGame {
-    home_id: usize,
-    away_id: usize,
+pub(crate) struct SimGame {
+    pub(crate) home_id: usize,
+    pub(crate) away_id: usize,
     /// Cumulative u32 thresholds for [HomeReg, AwayReg, HomeOt, HomeSo, AwayOt] (AwaySo is remainder)
-    t: [u32; 5],
+    pub(crate) t: [u32; 5],
+}
+
+pub(crate) struct PreparedSim {
+    pub(crate) base_teams: [TeamSim; 32],
+    pub(crate) current_points: [u16; 32],
+    pub(crate) remaining_counts: [u16; 32],
+    pub(crate) sigma_u32: [f64; 32],
+    pub(crate) east_layout: ConferenceLayout,
+    pub(crate) west_layout: ConferenceLayout,
+    pub(crate) sim_games: Vec<SimGame>,
+    pub(crate) playoff_home_u32: [[u32; 32]; 32],
+    pub(crate) team_confs: [Conference; 32],
+    pub(crate) team_divs: [usize; 32],
+    pub(crate) target_id: Option<usize>,
+    pub(crate) target_conf: Conference,
+    pub(crate) target_div: usize,
+    pub(crate) use_uncertainty: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,26 +93,27 @@ pub struct GameImportance {
 #[derive(Debug, Clone, Serialize)]
 pub struct SimResults {
     pub num_sims: u64,
+    pub backend: String,
     pub target_team: Option<String>,
     pub teams: Vec<TeamOdds>,
     pub root_for_games: Vec<GameImportance>,
 }
 
-struct SimAcc {
-    in_playoffs: [u64; 32],
-    div_wins: [u64; 32],
-    round2: [u64; 32],
-    conf_final: [u64; 32],
-    cup_final: [u64; 32],
-    cup_win: [u64; 32],
-    total_points: [u64; 32],
-    finish_counts: [[u64; 16]; 32],
-    win_good: Vec<u64>,
-    loss_good: Vec<u64>,
+pub(crate) struct SimAcc {
+    pub(crate) in_playoffs: [u64; 32],
+    pub(crate) div_wins: [u64; 32],
+    pub(crate) round2: [u64; 32],
+    pub(crate) conf_final: [u64; 32],
+    pub(crate) cup_final: [u64; 32],
+    pub(crate) cup_win: [u64; 32],
+    pub(crate) total_points: [u64; 32],
+    pub(crate) finish_counts: [[u64; 16]; 32],
+    pub(crate) win_good: Vec<u64>,
+    pub(crate) loss_good: Vec<u64>,
 }
 
 impl SimAcc {
-    fn new(num_games: usize) -> Self {
+    pub(crate) fn new(num_games: usize) -> Self {
         Self {
             in_playoffs: [0; 32],
             div_wins: [0; 32],
@@ -440,6 +467,7 @@ pub fn run_simulation(
     num_sims: u64,
     model: ProbModel,
     uncertainty: bool,
+    backend: Backend,
     target_team: Option<&str>,
     seed: u64,
 ) -> anyhow::Result<SimResults> {
@@ -573,11 +601,137 @@ pub fn run_simulation(
     };
 
     let use_uncertainty = uncertainty && model == ProbModel::Strength;
+
+    let prep = PreparedSim {
+        base_teams,
+        current_points,
+        remaining_counts,
+        sigma_u32,
+        east_layout,
+        west_layout,
+        sim_games,
+        playoff_home_u32,
+        team_confs,
+        team_divs,
+        target_id,
+        target_conf,
+        target_div,
+        use_uncertainty,
+    };
+
+    let (acc, backend_name) = match backend {
+        Backend::Gpu => {
+            let (gpu_acc, dev_name) = gpu::run_metal(&prep, num_sims, seed)?;
+            (gpu_acc, format!("Metal GPU ({dev_name})"))
+        }
+        Backend::Cpu => {
+            let cpu_acc = run_cpu(&prep, num_sims, seed);
+            (cpu_acc, "CPU (rayon)".to_string())
+        }
+    };
+
+    let n_f = num_sims as f64;
+    let mut team_odds: Vec<TeamOdds> = snapshot
+        .teams
+        .iter()
+        .map(|t| {
+            let layout = if t.conference == Conference::East {
+                &prep.east_layout
+            } else {
+                &prep.west_layout
+            };
+            let (status, magic_number) = layout.clinch_status(
+                &prep.current_points,
+                &prep.remaining_counts,
+                t.id,
+                t.division.index_in_conference(),
+            );
+            TeamOdds {
+                abbrev: t.abbrev.clone(),
+                name: t.name.clone(),
+                conference: t.conference,
+                current_points: t.points,
+                games_played: t.games_played,
+                avg_points: acc.total_points[t.id] as f64 / n_f,
+                status,
+                magic_number,
+                playoff_pct: 100.0 * acc.in_playoffs[t.id] as f64 / n_f,
+                division_win_pct: 100.0 * acc.div_wins[t.id] as f64 / n_f,
+                round2_pct: 100.0 * acc.round2[t.id] as f64 / n_f,
+                conf_final_pct: 100.0 * acc.conf_final[t.id] as f64 / n_f,
+                cup_final_pct: 100.0 * acc.cup_final[t.id] as f64 / n_f,
+                cup_win_pct: 100.0 * acc.cup_win[t.id] as f64 / n_f,
+                seed_probs: acc.finish_counts[t.id]
+                    .iter()
+                    .map(|&c| 100.0 * c as f64 / n_f)
+                    .collect(),
+            }
+        })
+        .collect();
+
+    team_odds.sort_by(|a, b| {
+        b.playoff_pct
+            .partial_cmp(&a.playoff_pct)
+            .unwrap()
+            .then_with(|| b.cup_win_pct.partial_cmp(&a.cup_win_pct).unwrap())
+            .then_with(|| b.avg_points.partial_cmp(&a.avg_points).unwrap())
+    });
+
+    let mut root_for_games = Vec::new();
+    if prep.target_id.is_some() {
+        for (gi, g) in snapshot.remaining_games.iter().enumerate() {
+            let wg = acc.win_good[gi];
+            let lg = acc.loss_good[gi];
+            if wg == 0 && lg == 0 {
+                continue;
+            }
+            let (root_for, leverage_pct) = if wg > lg {
+                (Some(g.home_abbrev.clone()), 100.0 * (wg - lg) as f64 / n_f)
+            } else if lg > wg {
+                (Some(g.away_abbrev.clone()), 100.0 * (lg - wg) as f64 / n_f)
+            } else {
+                (None, 0.0)
+            };
+            root_for_games.push(GameImportance {
+                date: g.date.clone(),
+                home: g.home_abbrev.clone(),
+                away: g.away_abbrev.clone(),
+                root_for,
+                home_win_good: wg,
+                home_loss_good: lg,
+                leverage_pct,
+            });
+        }
+        root_for_games.sort_by(|a, b| b.leverage_pct.partial_cmp(&a.leverage_pct).unwrap());
+    }
+
+    Ok(SimResults {
+        num_sims,
+        backend: backend_name,
+        target_team: target_team.map(|s| s.to_uppercase()),
+        teams: team_odds,
+        root_for_games,
+    })
+}
+
+fn run_cpu(prep: &PreparedSim, num_sims: u64, seed: u64) -> SimAcc {
     let chunk_size = 5_000u64;
     let num_chunks = num_sims.div_ceil(chunk_size);
-    let num_games = sim_games.len();
+    let num_games = prep.sim_games.len();
+    let use_uncertainty = prep.use_uncertainty;
+    let base_teams = prep.base_teams;
+    let sigma_u32 = prep.sigma_u32;
+    let east_layout = prep.east_layout;
+    let west_layout = prep.west_layout;
+    let sim_games = &prep.sim_games;
+    let playoff_home_u32 = &prep.playoff_home_u32;
+    let team_confs = prep.team_confs;
+    let team_divs = prep.team_divs;
+    let target_id = prep.target_id;
+    let target_conf = prep.target_conf;
+    let target_div = prep.target_div;
 
-    let acc = (0..num_chunks)
+    (0..num_chunks)
         .into_par_iter()
         .map(|chunk_idx| {
             let start = chunk_idx * chunk_size;
@@ -653,11 +807,10 @@ pub fn run_simulation(
                     }
                 }
 
-                // 4-round NHL Playoff Bracket -> Stanley Cup Champion
                 let east_champ = sim_conference_playoffs(
                     &east_seeding,
                     &teams,
-                    &playoff_home_u32,
+                    playoff_home_u32,
                     &deltas,
                     &mut rng,
                     &mut local,
@@ -665,7 +818,7 @@ pub fn run_simulation(
                 let west_champ = sim_conference_playoffs(
                     &west_seeding,
                     &teams,
-                    &playoff_home_u32,
+                    playoff_home_u32,
                     &deltas,
                     &mut rng,
                     &mut local,
@@ -675,10 +828,9 @@ pub fn run_simulation(
                 } else {
                     (west_champ, east_champ)
                 };
-                let cup_winner = sim_best_of_7(h_scf, l_scf, &playoff_home_u32, &deltas, &mut rng);
+                let cup_winner = sim_best_of_7(h_scf, l_scf, playoff_home_u32, &deltas, &mut rng);
                 local.cup_win[cup_winner] += 1;
 
-                // O(1) critical-game "who to root for" sensitivity analysis
                 if let Some(tid) = target_id {
                     let layout = if target_conf == Conference::East {
                         &east_layout
@@ -705,6 +857,7 @@ pub fn run_simulation(
 
                     if critical {
                         let target_key = teams[tid].sort_key();
+                        let target_pts = orig_pts as i32;
 
                         for (gi, g) in sim_games.iter().enumerate() {
                             let h_in_conf = team_confs[g.home_id] == target_conf;
@@ -715,7 +868,6 @@ pub fn run_simulation(
 
                             let orig_out = outcomes[gi];
                             if g.home_id == tid || g.away_id == tid {
-                                // Target team's own game: target_key changes, use O(15) zero-sort check
                                 reverse_outcome(&mut teams, g.home_id, g.away_id, orig_out);
 
                                 apply_outcome(&mut teams, g.home_id, g.away_id, Outcome::HomeReg);
@@ -734,11 +886,15 @@ pub fn run_simulation(
                                     local.loss_good[gi] += 1;
                                 }
                             } else {
-                                // O(1) incremental update for non-target games!
+                                if (teams[g.home_id].points as i32 - target_pts).abs() > 4
+                                    && (teams[g.away_id].points as i32 - target_pts).abs() > 4
+                                {
+                                    continue;
+                                }
+
                                 let mut am = base_above_my;
                                 let mut ao = base_above_other;
 
-                                // Remove original contributions of home & away
                                 if h_in_conf && teams[g.home_id].sort_key() > target_key {
                                     if team_divs[g.home_id] == target_div { am -= 1; } else { ao -= 1; }
                                 }
@@ -748,7 +904,6 @@ pub fn run_simulation(
 
                                 reverse_outcome(&mut teams, g.home_id, g.away_id, orig_out);
 
-                                // Test HomeReg
                                 apply_outcome(&mut teams, g.home_id, g.away_id, Outcome::HomeReg);
                                 let mut am_w = am;
                                 let mut ao_w = ao;
@@ -761,7 +916,6 @@ pub fn run_simulation(
                                 let win_good = ConferenceLayout::playoffs_from_counts(am_w, ao_w);
                                 reverse_outcome(&mut teams, g.home_id, g.away_id, Outcome::HomeReg);
 
-                                // Test AwayReg
                                 apply_outcome(&mut teams, g.home_id, g.away_id, Outcome::AwayReg);
                                 let mut am_l = am;
                                 let mut ao_l = ao;
@@ -774,7 +928,6 @@ pub fn run_simulation(
                                 let loss_good = ConferenceLayout::playoffs_from_counts(am_l, ao_l);
                                 reverse_outcome(&mut teams, g.home_id, g.away_id, Outcome::AwayReg);
 
-                                // Restore original outcome
                                 apply_outcome(&mut teams, g.home_id, g.away_id, orig_out);
 
                                 if win_good && !loss_good {
@@ -790,87 +943,5 @@ pub fn run_simulation(
 
             local
         })
-        .reduce(|| SimAcc::new(num_games), SimAcc::merge);
-
-    let n_f = num_sims as f64;
-    let mut team_odds: Vec<TeamOdds> = snapshot
-        .teams
-        .iter()
-        .map(|t| {
-            let layout = if t.conference == Conference::East {
-                &east_layout
-            } else {
-                &west_layout
-            };
-            let (status, magic_number) = layout.clinch_status(
-                &current_points,
-                &remaining_counts,
-                t.id,
-                t.division.index_in_conference(),
-            );
-            TeamOdds {
-                abbrev: t.abbrev.clone(),
-                name: t.name.clone(),
-                conference: t.conference,
-                current_points: t.points,
-                games_played: t.games_played,
-                avg_points: acc.total_points[t.id] as f64 / n_f,
-                status,
-                magic_number,
-                playoff_pct: 100.0 * acc.in_playoffs[t.id] as f64 / n_f,
-                division_win_pct: 100.0 * acc.div_wins[t.id] as f64 / n_f,
-                round2_pct: 100.0 * acc.round2[t.id] as f64 / n_f,
-                conf_final_pct: 100.0 * acc.conf_final[t.id] as f64 / n_f,
-                cup_final_pct: 100.0 * acc.cup_final[t.id] as f64 / n_f,
-                cup_win_pct: 100.0 * acc.cup_win[t.id] as f64 / n_f,
-                seed_probs: acc.finish_counts[t.id]
-                    .iter()
-                    .map(|&c| 100.0 * c as f64 / n_f)
-                    .collect(),
-            }
-        })
-        .collect();
-
-    team_odds.sort_by(|a, b| {
-        b.playoff_pct
-            .partial_cmp(&a.playoff_pct)
-            .unwrap()
-            .then_with(|| b.cup_win_pct.partial_cmp(&a.cup_win_pct).unwrap())
-            .then_with(|| b.avg_points.partial_cmp(&a.avg_points).unwrap())
-    });
-
-    let mut root_for_games = Vec::new();
-    if target_id.is_some() {
-        for (gi, g) in snapshot.remaining_games.iter().enumerate() {
-            let wg = acc.win_good[gi];
-            let lg = acc.loss_good[gi];
-            if wg == 0 && lg == 0 {
-                continue;
-            }
-            let (root_for, leverage_pct) = if wg > lg {
-                (Some(g.home_abbrev.clone()), 100.0 * (wg - lg) as f64 / n_f)
-            } else if lg > wg {
-                (Some(g.away_abbrev.clone()), 100.0 * (lg - wg) as f64 / n_f)
-            } else {
-                (None, 0.0)
-            };
-            root_for_games.push(GameImportance {
-                date: g.date.clone(),
-                home: g.home_abbrev.clone(),
-                away: g.away_abbrev.clone(),
-                root_for,
-                home_win_good: wg,
-                home_loss_good: lg,
-                leverage_pct,
-            });
-        }
-        root_for_games.sort_by(|a, b| b.leverage_pct.partial_cmp(&a.leverage_pct).unwrap());
-    }
-
-    Ok(SimResults {
-        num_sims,
-        target_team: target_team.map(|s| s.to_uppercase()),
-        teams: team_odds,
-        root_for_games,
-    })
+        .reduce(|| SimAcc::new(num_games), SimAcc::merge)
 }
